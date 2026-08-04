@@ -1,0 +1,5 @@
+clip_id,split,cache_path,engagement,boredom,confusion,frustration
+1100011002,Train,Train/110001/1100011002.npz,2,1,0,0
+1100012001,Validation,Validation/110001/1100012001.npz,3,0,1,0
+1100013001,Test,Test/110001/1100013001.npz,2,1,0,1
+

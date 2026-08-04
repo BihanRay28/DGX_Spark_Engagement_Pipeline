@@ -1,0 +1,54 @@
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Training outputs
+outputs/
+runs/
+wandb/
+
+# Model checkpoints
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Extracted DAiSEE crop cache
+# Keep the ZIP, but do not commit its extracted contents.
+data/crop_cache/
+
+# Temporary cache augmentation files
+*.tmp
+*.bak
+
+# Logs
+*.log
+
+# Test coverage
+.coverage
+htmlcov/
+coverage.xml
+
+# Jupyter temporary files
+.ipynb_checkpoints/

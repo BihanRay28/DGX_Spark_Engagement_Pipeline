@@ -1,0 +1,7 @@
+numpy>=1.26
+Pillow>=10.0
+matplotlib>=3.8
+tqdm>=4.66
+torch>=2.2
+torchvision>=0.17
+
