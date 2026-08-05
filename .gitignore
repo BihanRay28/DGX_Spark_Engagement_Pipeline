@@ -37,6 +37,11 @@ wandb/
 # Extracted DAiSEE crop cache
 # Keep the ZIP, but do not commit its extracted contents.
 data/crop_cache/
+/daisee_crop_cache_v1/
+/daisee_crop_cache_v1.zip
+
+# DAiSEE labels are copied locally beside the dataset.
+/Labels/
 
 # Temporary cache augmentation files
 *.tmp

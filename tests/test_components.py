@@ -2,11 +2,35 @@ from __future__ import annotations
 
 import numpy as np
 import torch
+from torch import nn
 
-from daisee_crop_seca_bilstm.add_positional_metadata_to_cache import build_position_metadata
-from daisee_crop_seca_bilstm.bilstm_temporal_attention import BiLSTMTemporalAttention
-from daisee_crop_seca_bilstm.dataset import segment_sample_indices
-from daisee_crop_seca_bilstm.seca_token_fusion import SECAViewFusion, ViewTokenEncoder
+try:
+    from daisee_crop_seca_bilstm.add_positional_metadata_to_cache import (
+        build_position_metadata,
+    )
+    from daisee_crop_seca_bilstm.bilstm_temporal_attention import (
+        BiLSTMTemporalAttention,
+    )
+    from daisee_crop_seca_bilstm.config import VIEWS, TrainConfig
+    from daisee_crop_seca_bilstm.dataset import segment_sample_indices
+    from daisee_crop_seca_bilstm.densenet121_crop_encoder import (
+        DenseNet121CropEncoder,
+    )
+    from daisee_crop_seca_bilstm.model import DAiSEECropSECABiLSTM
+    from daisee_crop_seca_bilstm.seca_token_fusion import (
+        SECAViewFusion,
+        ViewTokenEncoder,
+    )
+except ModuleNotFoundError as error:
+    if error.name != "daisee_crop_seca_bilstm":
+        raise
+    from add_positional_metadata_to_cache import build_position_metadata
+    from bilstm_temporal_attention import BiLSTMTemporalAttention
+    from config import VIEWS, TrainConfig
+    from dataset import segment_sample_indices
+    from densenet121_crop_encoder import DenseNet121CropEncoder
+    from model import DAiSEECropSECABiLSTM
+    from seca_token_fusion import SECAViewFusion, ViewTokenEncoder
 
 
 def test_position_metadata_shapes() -> None:
@@ -54,6 +78,51 @@ def test_epoch_sampling_changes_but_is_reproducible() -> None:
     assert np.array_equal(first, repeated)
     assert not np.array_equal(first, next_epoch)
     assert np.all(np.diff(first) >= 0)
+
+
+class _HalfPrecisionEncoder(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.scale = nn.Parameter(torch.tensor(1.0, dtype=torch.float16))
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        return torch.ones(
+            (len(images), DenseNet121CropEncoder.feature_dim),
+            device=images.device,
+            dtype=torch.float16,
+        ) * self.scale
+
+
+def test_encode_views_preserves_amp_encoder_dtype() -> None:
+    model = DAiSEECropSECABiLSTM.__new__(DAiSEECropSECABiLSTM)
+    nn.Module.__init__(model)
+    model.config = TrainConfig()
+    model.encoders = nn.ModuleDict({view: _HalfPrecisionEncoder() for view in VIEWS})
+
+    batch, time = 2, 3
+    images = {
+        view: torch.randn(batch, time, 3, 8, 8, dtype=torch.float32) for view in VIEWS
+    }
+    view_mask = torch.ones(batch, time, len(VIEWS), dtype=torch.bool)
+    view_mask[0, 1, 1] = False
+    view_mask[1, 2, 2] = False
+
+    features = model._encode_views(images, view_mask)
+
+    for view in VIEWS:
+        assert features[view].dtype == torch.float16
+        assert features[view].shape == (
+            batch,
+            time,
+            DenseNet121CropEncoder.feature_dim,
+        )
+    assert torch.count_nonzero(features["face"][0, 1]) == 0
+    assert torch.count_nonzero(features["eyes"][1, 2]) == 0
+
+    sum(feature.sum() for feature in features.values()).backward()
+    for encoder in model.encoders.values():
+        assert encoder.scale.grad is not None
+        assert encoder.scale.grad.item() > 0
 
 
 def test_token_seca_and_temporal_shapes() -> None:

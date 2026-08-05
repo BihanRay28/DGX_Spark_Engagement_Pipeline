@@ -67,12 +67,20 @@ class DAiSEECropSECABiLSTM(nn.Module):
             if view == "global":
                 valid = torch.ones_like(valid)
             valid_indices = torch.nonzero(valid, as_tuple=False).squeeze(1)
-            encoded_flat = flattened.new_zeros(
-                (batch * time, DenseNet121CropEncoder.feature_dim)
-            )
             if valid_indices.numel() > 0:
                 encoded_valid = self.encoders[view](flattened.index_select(0, valid_indices))
+                # CUDA autocast can make DenseNet return float16 even though the
+                # input images are float32. index_copy requires destination and
+                # source to have identical dtypes, so allocate from the encoder
+                # output rather than from the input image tensor.
+                encoded_flat = encoded_valid.new_zeros(
+                    (batch * time, encoded_valid.shape[-1])
+                )
                 encoded_flat = encoded_flat.index_copy(0, valid_indices, encoded_valid)
+            else:
+                encoded_flat = flattened.new_zeros(
+                    (batch * time, DenseNet121CropEncoder.feature_dim)
+                )
             features[view] = encoded_flat.reshape(batch, time, -1)
         return features
 

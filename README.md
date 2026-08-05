@@ -9,7 +9,7 @@ BiLSTM, temporal attention pooling, and four DAiSEE classification heads.
 
 | File | Purpose |
 | --- | --- |
-| `paths.py` | Portable repository-relative paths, including the supplied data ZIP. |
+| `paths.py` | Resolves the dataset, labels, and outputs from the repository root. |
 | `add_positional_metadata_to_cache.py` | Optionally writes sidecars; the real v1 cache can also be read directly. |
 | `preflight.py` | Validates label/cache matching and the real positional metadata before training. |
 | `dataset.py` | Loads caches and samples 10 different segment-random frames each training epoch. |
@@ -65,12 +65,13 @@ pixel cache untouched. Training reads sidecars automatically. Use
 `--write-mode inplace` to atomically insert the same arrays into each original
 cache.
 
-## Labels (required, kept with the code)
+## Labels (required, stored locally at the repository root)
 
 `crop_cache_manifest.json` is only a cache-build summary. It contains cache
 counts and configuration but **does not contain the four training targets**.
 
-Copy these three original files from the DAiSEE download:
+Copy these three original files from the DAiSEE download into `Labels/` beside
+`train.py`:
 
 ```text
 Labels/
@@ -102,20 +103,18 @@ indexes `.npz` files recursively by clip ID and requires a unique match.
 
 ## Setup and run
 
-1. From the repository root, extract the supplied archive into the repository
-   root. The archive itself must contain the top-level `daisee_crop_cache_v1/`
-   directory:
+This GitHub repository uses a **flattened layout**. The Python files, extracted
+dataset, and label directory are all directly inside the repository root. Do
+not create a `daisee_crop_seca_bilstm/` subdirectory.
 
-```bash
-unzip daisee_crop_cache_v1.zip -d .
-```
-
-After extraction, the repository must contain:
+The required Tesla layout is:
 
 ```text
-repository-root/
-  daisee_crop_seca_bilstm/
-  daisee_crop_cache_v1.zip
+Tesla_Engagement_Pipeline/
+  train.py
+  model.py
+  preflight.py
+  requirements.txt
   daisee_crop_cache_v1/
     Train/
     Validation/
@@ -127,34 +126,52 @@ repository-root/
     TestLabels.csv
 ```
 
-2. Install the pinned CUDA 12.8 environment:
+`daisee_crop_cache_v1/`, its ZIP, `Labels/`, and generated outputs are local
+machine data and are intentionally ignored by Git. Pulling a code update does
+not delete or relocate them.
+
+1. Pull the latest code from the repository root:
 
 ```bash
-python -m pip install -r daisee_crop_seca_bilstm/requirements.txt
+cd ~/Tesla_Engagement_Pipeline
+git pull origin main
 ```
 
-For a flattened repository, use `python -m pip install -r requirements.txt`.
-3. Validate the extracted cache and label files:
+2. If the dataset is still zipped, extract it into the same root. The archive
+   must contain the top-level `daisee_crop_cache_v1/` directory:
 
 ```bash
-python -m daisee_crop_seca_bilstm.preflight
+unzip daisee_crop_cache_v1.zip -d .
 ```
 
-For a flattened repository, use `python preflight.py`.
-
-4. Verify the full network on that machine:
+3. Activate the Tesla virtual environment and install the pinned CUDA 12.8
+   packages plus the test runner:
 
 ```bash
-python -m daisee_crop_seca_bilstm.smoke_test
+source venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-5. Train directly. The positional sidecar command is no longer required:
+4. Validate paths, labels, cache matching, and position metadata before using
+   the GPU:
 
 ```bash
-python -m daisee_crop_seca_bilstm.train
+python preflight.py
 ```
 
-If the repository was intentionally flattened, use:
+5. Run the component tests, including the CUDA-AMP dtype regression test:
+
+```bash
+python -m pytest -q
+```
+
+6. Verify a complete forward pass:
+
+```bash
+python smoke_test.py
+```
+
+7. Start training only after all commands above pass:
 
 ```bash
 python train.py
@@ -164,15 +181,15 @@ Optional: precompute compact position sidecars. This now understands the real
 consolidated `geometry`, `bboxes`, and `view_mask` keys:
 
 ```bash
-python -m daisee_crop_seca_bilstm.add_positional_metadata_to_cache
+python add_positional_metadata_to_cache.py
 ```
 
 Useful overrides:
 
 ```bash
-python -m daisee_crop_seca_bilstm.train \
+python train.py \
   --cache-root /data/daisee_crop_cache_v1 \
-  --labels-root /path/to/repository/Labels \
+  --labels-root /home/ubuntu/Tesla_Engagement_Pipeline/Labels \
   --output-root /data/daisee/outputs \
   --batch-size 2 --workers 4 --device cuda
 ```
@@ -180,11 +197,29 @@ python -m daisee_crop_seca_bilstm.train \
 Resume with the run's latest checkpoint:
 
 ```bash
-python -m daisee_crop_seca_bilstm.train --resume /path/to/latest_model.pt
+python train.py --resume /path/to/latest_model.pt
 ```
 
 The default experiment is from scratch, as specified by the controlled
 architecture. `--pretrained-backbones` intentionally changes that experiment.
+
+## CUDA mixed-precision safety
+
+Training uses AMP on CUDA. DenseNet can therefore return `float16` features
+from `float32` image tensors. The masked-view scatter buffer in `model.py` is
+created from the encoder output, so its dtype and device always match before
+`index_copy` runs. This prevents:
+
+```text
+RuntimeError: index_copy_(): self and source expected to have the same dtype,
+but got (self) Float and (source) Half
+```
+
+The regression test `test_encode_views_preserves_amp_encoder_dtype` reproduces
+that exact mixed-dtype condition and also checks that gradients still reach all
+three encoders. If this error appears on the Tesla after an update, stop rather
+than disabling AMP or editing tensors manually. Confirm that `git pull origin
+main` completed, then rerun `python -m pytest -q` before restarting training.
 
 ## Ten-frame sampling
 
