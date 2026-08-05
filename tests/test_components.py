@@ -29,6 +29,24 @@ def test_position_metadata_shapes() -> None:
     assert metadata["view_mask"].shape == (count, 3)
 
 
+def test_real_cache_consolidated_metadata_contract() -> None:
+    count = 12
+    data = {
+        "view_order": np.asarray(["global", "face", "eyes"]),
+        "global": np.zeros((count, 24, 24, 3), dtype=np.uint8),
+        "face": np.ones((count, 16, 16, 3), dtype=np.uint8),
+        "eyes": np.ones((count, 8, 16, 3), dtype=np.uint8),
+        "frame_ids": np.arange(1, count + 1),
+        "geometry": np.random.default_rng(1).random((count, 3, 7), dtype=np.float32),
+        "view_mask": np.ones((count, 3), dtype=bool),
+        "bboxes": np.zeros((count, 3, 4), dtype=np.int32),
+    }
+    metadata = build_position_metadata(data, token_dim=128)
+    assert np.array_equal(metadata["roi_geometry"], data["geometry"])
+    assert np.array_equal(metadata["view_mask"], data["view_mask"])
+    assert metadata["temporal_positional_encoding"].shape == (count, 128)
+
+
 def test_epoch_sampling_changes_but_is_reproducible() -> None:
     first = segment_sample_indices(50, 10, True, seed=11)
     repeated = segment_sample_indices(50, 10, True, seed=11)
@@ -59,4 +77,3 @@ def test_token_seca_and_temporal_shapes() -> None:
     assert torch.allclose(view_weights[:, 2:5, 2], torch.zeros_like(view_weights[:, 2:5, 2]))
     assert clip.shape == (batch, 256)
     assert time_weights.shape == (batch, time)
-

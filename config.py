@@ -20,7 +20,9 @@ class TrainConfig:
     frames_per_clip: int = 10
     global_size: int = 224
     face_size: int = 160
-    eyes_size: int = 96
+    # Preserve the aspect ratio stored in the real cache.
+    eyes_height: int = 64
+    eyes_width: int = 128
 
     # Three separate DenseNet-121 instances are trained end-to-end from scratch.
     pretrained_backbones: bool = False
@@ -54,16 +56,15 @@ class TrainConfig:
     scheduler_patience: int = 8
     minimum_learning_rate: float = 1.0e-7
 
-    # Metadata produced by add_positional_metadata_to_cache.py is mandatory.
+    # Position metadata may be native cache fields or an optional sidecar.
     require_position_metadata: bool = True
 
-    def image_sizes(self) -> Dict[str, int]:
+    def image_sizes(self) -> Dict[str, tuple[int, int]]:
         return {
-            "global": self.global_size,
-            "face": self.face_size,
-            "eyes": self.eyes_size,
+            "global": (self.global_size, self.global_size),
+            "face": (self.face_size, self.face_size),
+            "eyes": (self.eyes_height, self.eyes_width),
         }
 
     def to_dict(self) -> dict:
         return asdict(self)
-

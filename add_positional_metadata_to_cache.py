@@ -86,6 +86,16 @@ def _height_width(frames: np.ndarray) -> tuple[int, int]:
     raise ValueError(f"Cannot identify channel dimension in {frames.shape}")
 
 
+def _view_indices(data: Mapping[str, np.ndarray]) -> list[int]:
+    """Return indices that reorder cache views into global, face, eyes."""
+    if "view_order" not in data:
+        return list(range(len(VIEWS)))
+    order = [str(value).strip().lower() for value in np.asarray(data["view_order"]).tolist()]
+    if set(order) != set(VIEWS) or len(order) != len(VIEWS):
+        raise ValueError(f"Unsupported view_order={order!r}; expected {list(VIEWS)!r}")
+    return [order.index(view) for view in VIEWS]
+
+
 def _original_size(data: Mapping[str, np.ndarray]) -> tuple[float, float]:
     if "original_size" in data:
         size = np.asarray(data["original_size"]).reshape(-1)
@@ -95,6 +105,17 @@ def _original_size(data: Mapping[str, np.ndarray]) -> tuple[float, float]:
         return float(np.asarray(data["frame_width"]).item()), float(
             np.asarray(data["frame_height"]).item()
         )
+    # The real cache stores consolidated [N,3,4] xyxy boxes. The global box is
+    # the full original frame and therefore preserves its true width/height.
+    if "bboxes" in data:
+        boxes = np.asarray(data["bboxes"])
+        if boxes.ndim == 3 and boxes.shape[1:] == (len(VIEWS), 4):
+            global_index = _view_indices(data)[0]
+            global_boxes = boxes[:, global_index].astype(np.float32)
+            width = float(np.max(global_boxes[:, 2]))
+            height = float(np.max(global_boxes[:, 3]))
+            if width > 0 and height > 0:
+                return width, height
     global_frames = _first(data, FRAME_KEYS["global"])
     if global_frames is None:
         raise KeyError("Original image size and global frames are both missing")
@@ -162,43 +183,81 @@ def build_position_metadata(
     missing_box_policy: str = "error",
 ) -> Dict[str, np.ndarray]:
     count = _frame_count(data)
-    width, height = _original_size(data)
-    view_mask = np.zeros((count, len(VIEWS)), dtype=bool)
-    roi_geometry = np.zeros((count, len(VIEWS), 7), dtype=np.float32)
+    view_indices = _view_indices(data)
 
-    for view_index, view in enumerate(VIEWS):
-        frames = _first(data, FRAME_KEYS[view])
-        mask = _first(data, MASK_KEYS[view])
-        valid = _infer_valid(frames, count) if mask is None else np.asarray(mask, dtype=bool).reshape(-1)
-        if len(valid) != count:
-            raise ValueError(f"{view} mask has {len(valid)} rows; expected {count}")
-        if view == "global":
-            valid[:] = True
-
-        quality = _first(data, QUALITY_KEYS[view])
-        quality_array = valid.astype(np.float32) if quality is None else np.asarray(
-            quality, dtype=np.float32
-        ).reshape(-1)
-        if len(quality_array) != count:
-            raise ValueError(f"{view} quality has {len(quality_array)} rows; expected {count}")
-
-        boxes = _first(data, BOX_KEYS[view])
-        if boxes is None:
-            if view == "global" or missing_box_policy == "full-frame":
-                boxes = np.tile(np.array([0.0, 0.0, width, height], dtype=np.float32), (count, 1))
-            elif not np.any(valid):
-                boxes = np.zeros((count, 4), dtype=np.float32)
-            else:
-                raise KeyError(
-                    f"Missing original-frame {view} boxes. Crop pixels cannot reconstruct true ROI "
-                    "position. Add a recognized bbox key or use --missing-box-policy full-frame "
-                    "only if crop-local geometry is intentionally acceptable."
+    # Native cache contract: geometry is already the architecture's exact
+    # [cx/W, cy/H, w/W, h/H, area, quality, valid] representation.
+    native_geometry = _first(data, ("roi_geometry", "geometry"))
+    native_mask = _first(data, ("view_mask",))
+    if native_geometry is not None:
+        native_geometry = np.asarray(native_geometry, dtype=np.float32)
+        if native_geometry.shape != (count, len(VIEWS), 7):
+            raise ValueError(
+                f"Native geometry must be {(count, len(VIEWS), 7)}, got {native_geometry.shape}"
+            )
+        roi_geometry = native_geometry[:, view_indices].copy()
+        if native_mask is None:
+            view_mask = roi_geometry[:, :, 6].astype(bool)
+        else:
+            native_mask = np.asarray(native_mask, dtype=bool)
+            if native_mask.shape != (count, len(VIEWS)):
+                raise ValueError(
+                    f"Native view_mask must be {(count, len(VIEWS))}, got {native_mask.shape}"
                 )
+            view_mask = native_mask[:, view_indices].copy()
+        view_mask[:, 0] = True
+    else:
+        width, height = _original_size(data)
+        view_mask = np.zeros((count, len(VIEWS)), dtype=bool)
+        roi_geometry = np.zeros((count, len(VIEWS), 7), dtype=np.float32)
 
-        view_mask[:, view_index] = valid
-        roi_geometry[:, view_index] = _boxes_to_geometry(
-            boxes, quality_array, valid, width, height, box_format
-        )
+        consolidated_boxes = _first(data, ("bboxes",))
+        if consolidated_boxes is not None:
+            consolidated_boxes = np.asarray(consolidated_boxes)
+            if consolidated_boxes.shape != (count, len(VIEWS), 4):
+                raise ValueError(
+                    f"Consolidated bboxes must be {(count, len(VIEWS), 4)}, "
+                    f"got {consolidated_boxes.shape}"
+                )
+            consolidated_boxes = consolidated_boxes[:, view_indices]
+
+        for view_index, view in enumerate(VIEWS):
+            frames = _first(data, FRAME_KEYS[view])
+            mask = _first(data, MASK_KEYS[view])
+            valid = _infer_valid(frames, count) if mask is None else np.asarray(mask, dtype=bool).reshape(-1)
+            if native_mask is not None:
+                valid = np.asarray(native_mask[:, view_indices[view_index]], dtype=bool)
+            if len(valid) != count:
+                raise ValueError(f"{view} mask has {len(valid)} rows; expected {count}")
+            if view == "global":
+                valid[:] = True
+
+            quality = _first(data, QUALITY_KEYS[view])
+            quality_array = valid.astype(np.float32) if quality is None else np.asarray(
+                quality, dtype=np.float32
+            ).reshape(-1)
+            if len(quality_array) != count:
+                raise ValueError(f"{view} quality has {len(quality_array)} rows; expected {count}")
+
+            boxes = _first(data, BOX_KEYS[view])
+            if boxes is None and consolidated_boxes is not None:
+                boxes = consolidated_boxes[:, view_index]
+            if boxes is None:
+                if view == "global" or missing_box_policy == "full-frame":
+                    boxes = np.tile(np.array([0.0, 0.0, width, height], dtype=np.float32), (count, 1))
+                elif not np.any(valid):
+                    boxes = np.zeros((count, 4), dtype=np.float32)
+                else:
+                    raise KeyError(
+                        f"Missing original-frame {view} boxes. Crop pixels cannot reconstruct true ROI "
+                        "position. Add a recognized bbox key or use --missing-box-policy full-frame "
+                        "only if crop-local geometry is intentionally acceptable."
+                    )
+
+            view_mask[:, view_index] = valid
+            roi_geometry[:, view_index] = _boxes_to_geometry(
+                boxes, quality_array, valid, width, height, box_format
+            )
 
     frame_indices = _first(data, ("frame_indices", "frame_ids", "indices"))
     if frame_indices is None:

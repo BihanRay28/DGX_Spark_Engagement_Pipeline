@@ -22,7 +22,7 @@ try:
     from .dataset import DAiSEECropCacheDataset, seed_worker
     from .metrics import EpochAccumulator, multitask_cross_entropy
     from .model import DAiSEECropSECABiLSTM
-    from .paths import CACHE_ROOT, MANIFEST_PATH, OUTPUT_ROOT, RESUME_CHECKPOINT
+    from .paths import CACHE_ROOT, LABELS_ROOT, OUTPUT_ROOT, RESUME_CHECKPOINT
     from .reporting import (
         atomic_json_dump,
         make_output_folders,
@@ -35,7 +35,7 @@ except ImportError:
     from dataset import DAiSEECropCacheDataset, seed_worker
     from metrics import EpochAccumulator, multitask_cross_entropy
     from model import DAiSEECropSECABiLSTM
-    from paths import CACHE_ROOT, MANIFEST_PATH, OUTPUT_ROOT, RESUME_CHECKPOINT
+    from paths import CACHE_ROOT, LABELS_ROOT, OUTPUT_ROOT, RESUME_CHECKPOINT
     from reporting import (
         atomic_json_dump,
         make_output_folders,
@@ -252,7 +252,16 @@ def evaluate_fixed(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cache-root", default=CACHE_ROOT)
-    parser.add_argument("--manifest", default=MANIFEST_PATH)
+    parser.add_argument(
+        "--labels-root",
+        default=LABELS_ROOT,
+        help="Directory containing TrainLabels.csv, ValidationLabels.csv, TestLabels.csv",
+    )
+    parser.add_argument(
+        "--manifest",
+        default=None,
+        help="Optional custom clip-level CSV/JSON label manifest; overrides --labels-root",
+    )
     parser.add_argument("--output-root", default=OUTPUT_ROOT)
     parser.add_argument("--resume", default=RESUME_CHECKPOINT)
     parser.add_argument("--run-name", default=None)
@@ -271,7 +280,7 @@ def main() -> None:
         name
         for name, value in (
             ("CACHE_ROOT/--cache-root", args.cache_root),
-            ("MANIFEST_PATH/--manifest", args.manifest),
+            ("LABELS_ROOT/--labels-root", args.manifest or args.labels_root),
             ("OUTPUT_ROOT/--output-root", args.output_root),
         )
         if not value
@@ -310,8 +319,9 @@ def main() -> None:
     tqdm.write(
         f"Device: {device} | OS: {platform.system()} | AMP: {config.amp and device.type == 'cuda'}"
     )
+    label_source = args.manifest or args.labels_root
     datasets = {
-        split: DAiSEECropCacheDataset(args.cache_root, args.manifest, split, config)
+        split: DAiSEECropCacheDataset(args.cache_root, label_source, split, config)
         for split in ("train", "validation", "test")
     }
     loaders = {
@@ -326,6 +336,16 @@ def main() -> None:
     tqdm.write(
         "Clips | " + " | ".join(f"{split}={len(dataset)}" for split, dataset in datasets.items())
     )
+    unmatched = {
+        split: dataset.unmatched_label_count
+        for split, dataset in datasets.items()
+        if dataset.unmatched_label_count
+    }
+    if unmatched:
+        tqdm.write(
+            "Label rows without a cached clip were skipped | "
+            + " | ".join(f"{split}={count}" for split, count in unmatched.items())
+        )
 
     model = DAiSEECropSECABiLSTM(config).to(device)
     optimizer = AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)

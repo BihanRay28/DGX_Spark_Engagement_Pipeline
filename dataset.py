@@ -7,7 +7,7 @@ import hashlib
 import json
 import random
 from pathlib import Path
-from typing import Dict, Iterable, Mapping, Optional, Sequence
+from typing import Dict, Iterable, Mapping
 
 import numpy as np
 import torch
@@ -16,10 +16,14 @@ from torch.utils.data import Dataset
 from torchvision import transforms
 
 try:
-    from .add_positional_metadata_to_cache import FRAME_KEYS, _first
+    from .add_positional_metadata_to_cache import (
+        FRAME_KEYS,
+        _first,
+        build_position_metadata,
+    )
     from .config import TASKS, VIEWS, TrainConfig
 except ImportError:
-    from add_positional_metadata_to_cache import FRAME_KEYS, _first
+    from add_positional_metadata_to_cache import FRAME_KEYS, _first, build_position_metadata
     from config import TASKS, VIEWS, TrainConfig
 
 
@@ -30,33 +34,63 @@ LABEL_ALIASES = {
     "frustration": ("frustration", "Frustration", "frustration_label"),
 }
 
+CLIP_ALIASES = ("clip_id", "clipid", "clip", "video_id", "videoid", "video")
+SPLIT_ALIASES = ("split", "partition", "set")
+STANDARD_LABEL_FILES = {
+    "train": "TrainLabels.csv",
+    "validation": "ValidationLabels.csv",
+    "test": "TestLabels.csv",
+}
+
+
+def _normal_key(value: object) -> str:
+    return "".join(character for character in str(value).strip().casefold() if character.isalnum())
+
 
 def _value(record: Mapping[str, object], names: Iterable[str], required: bool = True) -> object:
+    normalized = {_normal_key(key): value for key, value in record.items()}
     for name in names:
-        if name in record and record[name] not in (None, ""):
-            return record[name]
+        value = normalized.get(_normal_key(name))
+        if value not in (None, ""):
+            return value
     if required:
         raise KeyError(f"Missing one of required fields: {tuple(names)}")
     return ""
 
 
+def _is_label_record(item: object) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    return bool(_value(item, CLIP_ALIASES, required=False)) and all(
+        _value(item, LABEL_ALIASES[task], required=False) != "" for task in TASKS
+    )
+
+
 def _records_from_json(path: Path) -> list[dict]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(payload, list):
-        return [dict(item) for item in payload]
+        records = [dict(item) for item in payload if _is_label_record(item)]
+        if records:
+            return records
     if isinstance(payload, dict):
         for list_key in ("records", "clips", "data", "samples"):
             if isinstance(payload.get(list_key), list):
-                return [dict(item) for item in payload[list_key]]
+                records = [dict(item) for item in payload[list_key] if _is_label_record(item)]
+                if records:
+                    return records
         records = []
         for clip_id, item in payload.items():
             if isinstance(item, dict):
                 record = dict(item)
                 record.setdefault("clip_id", clip_id)
-                records.append(record)
+                if _is_label_record(record):
+                    records.append(record)
         if records:
             return records
-    raise ValueError("JSON manifest must be a record list or a clip_id -> record mapping")
+    raise ValueError(
+        f"{path.name} contains no clip-level labels. The supplied crop_cache_manifest.json "
+        "is a cache-build summary, not a training-label manifest."
+    )
 
 
 def load_manifest(path: Path) -> list[dict]:
@@ -64,6 +98,51 @@ def load_manifest(path: Path) -> list[dict]:
         return _records_from_json(path)
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
         return [dict(row) for row in csv.DictReader(handle)]
+
+
+def _case_insensitive_child(directory: Path, filename: str) -> Path | None:
+    if not directory.is_dir():
+        return None
+    expected = filename.casefold()
+    for child in directory.iterdir():
+        if child.is_file() and child.name.casefold() == expected:
+            return child
+    return None
+
+
+def _load_standard_daisee_labels(labels_root: Path) -> list[dict]:
+    records: list[dict] = []
+    missing: list[str] = []
+    for split, filename in STANDARD_LABEL_FILES.items():
+        path = _case_insensitive_child(labels_root, filename)
+        if path is None:
+            missing.append(filename)
+            continue
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = [dict(row) for row in csv.DictReader(handle)]
+        for row in rows:
+            row["split"] = split
+        records.extend(rows)
+    if missing:
+        raise FileNotFoundError(
+            f"DAiSEE labels are incomplete in {labels_root}. Missing: {', '.join(missing)}. "
+            "Copy the three original files from DAiSEE/Labels into the repository's "
+            "top-level Labels directory before training. The cache directory does not "
+            "need to be changed."
+        )
+    return records
+
+
+def load_label_records(source: Path) -> list[dict]:
+    """Load one custom label manifest or the three official DAiSEE CSVs."""
+    if source.is_dir():
+        return _load_standard_daisee_labels(source)
+    if source.is_file():
+        return load_manifest(source)
+    raise FileNotFoundError(
+        f"Label source not found: {source}. Expected a record CSV/JSON or a Labels directory "
+        "containing TrainLabels.csv, ValidationLabels.csv, and TestLabels.csv."
+    )
 
 
 def normalize_split(value: object) -> str:
@@ -83,16 +162,32 @@ def _canonical_clip_id(value: object) -> str:
     return name
 
 
-def _build_cache_index(cache_root: Path) -> Dict[str, list[Path]]:
-    index: Dict[str, list[Path]] = {}
+def _build_cache_index(cache_root: Path) -> Dict[tuple[str, str], list[Path]]:
+    index: Dict[tuple[str, str], list[Path]] = {}
     for path in cache_root.rglob("*.npz"):
         if path.name.endswith(".positions.npz"):
             continue
-        index.setdefault(_canonical_clip_id(path.name), []).append(path)
+        relative_parts = path.relative_to(cache_root).parts[:-1]
+        split = None
+        for part in relative_parts:
+            try:
+                split = normalize_split(part)
+                break
+            except ValueError:
+                continue
+        if split is None:
+            continue
+        key = (split, _canonical_clip_id(path.name))
+        index.setdefault(key, []).append(path)
     return index
 
 
-def _resolve_cache_path(record: Mapping[str, object], cache_root: Path, index: Dict[str, list[Path]]) -> Path:
+def _resolve_cache_path(
+    record: Mapping[str, object],
+    split: str,
+    cache_root: Path,
+    index: Dict[tuple[str, str], list[Path]],
+) -> Path:
     explicit = _value(record, ("cache_path", "cache_relpath", "npz_path", "path"), required=False)
     if explicit:
         candidate = Path(str(explicit)).expanduser()
@@ -102,8 +197,8 @@ def _resolve_cache_path(record: Mapping[str, object], cache_root: Path, index: D
             return candidate.resolve()
         raise FileNotFoundError(f"Manifest cache path does not exist: {candidate}")
 
-    clip_id = _canonical_clip_id(_value(record, ("clip_id", "clip", "video_id", "video")))
-    candidates = index.get(clip_id, [])
+    clip_id = _canonical_clip_id(_value(record, CLIP_ALIASES))
+    candidates = index.get((split, clip_id), [])
     if len(candidates) == 1:
         return candidates[0].resolve()
     if not candidates:
@@ -167,8 +262,8 @@ def _to_pil(frame: np.ndarray) -> Image.Image:
     return Image.fromarray(array, mode="RGB")
 
 
-def make_transform(size: int, training: bool) -> transforms.Compose:
-    operations: list[object] = [transforms.Resize((size, size), antialias=True)]
+def make_transform(size: tuple[int, int], training: bool) -> transforms.Compose:
+    operations: list[object] = [transforms.Resize(size, antialias=True)]
     # Do not independently flip/jitter synchronized views: that would make the
     # global, face, and eyes tokens describe different augmentations of frame t.
     # Temporal re-sampling already provides controlled training variation.
@@ -187,12 +282,12 @@ class DAiSEECropCacheDataset(Dataset):
     def __init__(
         self,
         cache_root: str | Path,
-        manifest_path: str | Path,
+        labels_source: str | Path,
         split: str,
         config: TrainConfig,
     ) -> None:
         self.cache_root = Path(cache_root).expanduser().resolve()
-        self.manifest_path = Path(manifest_path).expanduser().resolve()
+        self.labels_source = Path(labels_source).expanduser().resolve()
         self.split = normalize_split(split)
         self.config = config
         self.training = self.split == "train"
@@ -200,24 +295,32 @@ class DAiSEECropCacheDataset(Dataset):
 
         if not self.cache_root.is_dir():
             raise NotADirectoryError(self.cache_root)
-        if not self.manifest_path.is_file():
-            raise FileNotFoundError(self.manifest_path)
-
-        raw_records = load_manifest(self.manifest_path)
+        raw_records = load_label_records(self.labels_source)
         cache_index = _build_cache_index(self.cache_root)
         self.records: list[dict] = []
+        self.unmatched_label_count = 0
         for raw in raw_records:
-            record_split = normalize_split(_value(raw, ("split", "Split", "partition")))
+            record_split = normalize_split(_value(raw, SPLIT_ALIASES))
             if record_split != self.split:
                 continue
-            clip_id = _canonical_clip_id(_value(raw, ("clip_id", "clip", "video_id", "video")))
+            clip_id = _canonical_clip_id(_value(raw, CLIP_ALIASES))
             labels = [int(_value(raw, LABEL_ALIASES[task])) for task in TASKS]
             if any(label < 0 or label >= config.num_classes for label in labels):
                 raise ValueError(f"Labels must be 0..{config.num_classes - 1}: {clip_id} -> {labels}")
+            try:
+                cache_path = _resolve_cache_path(
+                    raw, record_split, self.cache_root, cache_index
+                )
+            except FileNotFoundError:
+                # Official label tables can contain clips that were absent from
+                # the processed/cache source tree. They cannot be trained on,
+                # but their absence must not invalidate every usable cache.
+                self.unmatched_label_count += 1
+                continue
             self.records.append(
                 {
                     "clip_id": clip_id,
-                    "cache_path": _resolve_cache_path(raw, self.cache_root, cache_index),
+                    "cache_path": cache_path,
                     "labels": labels,
                 }
             )
@@ -242,10 +345,17 @@ class DAiSEECropCacheDataset(Dataset):
         if sidecar.is_file():
             with np.load(sidecar, allow_pickle=False) as loaded:
                 return {name: np.asarray(loaded[name]) for name in required}
-        if self.config.require_position_metadata:
-            raise FileNotFoundError(
-                f"Position metadata missing for {cache_path}. Run add_positional_metadata_to_cache.py first."
-            )
+        # The supplied cache already has geometry, view_mask, and frame_ids.
+        # Build only the deterministic temporal Fourier code in memory. This is
+        # identical to the optional sidecar and never rewrites the large cache.
+        try:
+            built = build_position_metadata(cache, token_dim=self.config.token_dim)
+            return {name: np.asarray(built[name]) for name in required}
+        except Exception as error:
+            if self.config.require_position_metadata:
+                raise ValueError(
+                    f"Cannot construct position metadata for {cache_path}: {error}"
+                ) from error
         count = len(_first(cache, FRAME_KEYS["global"]))
         return {
             "roi_geometry": np.zeros((count, 3, 7), dtype=np.float32),
@@ -276,8 +386,10 @@ class DAiSEECropCacheDataset(Dataset):
             frames = _first(cache, FRAME_KEYS[view])
             if frames is None:
                 # Missing crops are represented by zero images and masked out of SECA.
-                size = self.config.image_sizes()[view]
-                images[view] = torch.zeros((len(sample_indices), 3, size, size), dtype=torch.float32)
+                height, width = self.config.image_sizes()[view]
+                images[view] = torch.zeros(
+                    (len(sample_indices), 3, height, width), dtype=torch.float32
+                )
                 metadata["view_mask"][:, view_index] = False
                 continue
             if len(frames) != frame_count:
