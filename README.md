@@ -1,280 +1,204 @@
-# DAiSEE Crop-Based SECA-BiLSTM (A3)
+# DGX Spark DAiSEE Engagement Pipeline
 
-End-to-end controlled experiment using synchronized **global**, **face**, and
-**eyes** crops. The model uses three independent DenseNet-121 encoders, 128-D
-position-aware view tokens, masked SECA cross-view attention, a two-layer
-BiLSTM, temporal attention pooling, and four DAiSEE classification heads.
+End-to-end PyTorch training code for the crop-based DAiSEE ablation study used in the Emotion-Aware Smart Classroom Cognitive Analysis project. The pipeline predicts four clip-level targets - Engagement, Boredom, Confusion, and Frustration - at DAiSEE levels 0-3.
 
-## Files
+The current A1/A2/A3 training policy implements the supervisor-requested response to train/validation divergence: L2 regularization, synchronized rotation augmentation, dropout 0.50, 15 frames per clip, at least 150 completed epochs, and early stopping with patience 10 only after epoch 150.
 
-| File | Purpose |
-| --- | --- |
-| `paths.py` | Resolves the dataset, labels, and outputs from the repository root. |
-| `add_positional_metadata_to_cache.py` | Optionally writes sidecars; the real v1 cache can also be read directly. |
-| `preflight.py` | Validates label/cache matching and the real positional metadata before training. |
-| `dataset.py` | Loads caches and samples 10 different segment-random frames each training epoch. |
-| `densenet121_crop_encoder.py` | One DenseNet-121 crop encoder; `model.py` calls it three times with separate weights. |
-| `seca_token_fusion.py` | Builds global/face/eyes tokens and applies masked SECA fusion. |
-| `bilstm_temporal_attention.py` | Two vertically stacked BiLSTM layers and temporal attention pooling. |
-| `model.py` | Connects the full architecture and the four task heads. |
-| `train.py` | Training, joint early stopping, resume, histories, curves, checkpoints, and confusion matrices. |
+![DAiSEE crop-based SECA-BiLSTM architecture](docs/DAiSEE_Crop_Based_SECA_BiLSTM_Architecture.png)
 
-## Expected cache contract
+[Open the full architecture PDF](docs/DAiSEE_Crop_Based_SECA_BiLSTM_Architecture.pdf)
 
-One compressed `.npz` file represents one clip. Frame arrays must be synchronized
-and use either `[N,H,W,C]` or `[N,C,H,W]` layout.
+## What changed for the regularized runs
 
-Recognized frame keys:
+| Setting | A1 / A2 / A3 default | Behavior |
+|---|---:|---|
+| Frames per clip | 15 | Random segment sample for training; deterministic segment centers for validation/test |
+| Rotation augmentation | ±10 degrees | One sampled angle is applied to all 15 frames and every active crop view in a training clip |
+| Dropout | 0.50 | BiLSTM and temporal attention for A1; SECA, BiLSTM, and temporal attention for A2/A3 |
+| L2 coefficient | `1e-4` | Coupled weight decay in `torch.optim.Adam` |
+| Maximum epochs | 300 | Safety cap for unattended runs |
+| Minimum epochs | 150 | Patience does not accumulate during epochs 1-150 |
+| Early-stopping patience | 10 | Starts at epoch 151 and monitors validation mean macro-F1 |
+| Resume policy | `none` | Every default invocation starts with new model/optimizer state |
+| Output root | `outputs_regularized_15frame/` | Kept separate from the historical `outputs/` experiments |
 
-- Global: `global_frames`, `global`, `frames_global`, or `frames`
-- Face: `face_frames`, `face`, or `frames_face`
-- Eyes: `eyes_frames`, `eye_frames`, `eyes`, `eye`, or `frames_eyes`
+The best checkpoint is selected only by validation mean macro-F1. Test metrics are produced after reloading that checkpoint; the test split is never used for checkpoint selection.
 
-The supplied `daisee_crop_cache_v1` format is supported natively. It stores:
+## Ablations and model flow
 
-- `global [N,224,224,3]`
-- `face [N,160,160,3]`
-- `eyes [N,64,128,3]`
-- `geometry [N,3,7]`
-- `view_mask [N,3]`
-- `bboxes [N,3,4]`
-- `frame_ids [N]`
-- `view_order = [global, face, eyes]`
+| Experiment | Active views | Cross-view fusion | Temporal path |
+|---|---|---|---|
+| B1 | Global | None | DenseNet-121 → temporal attention |
+| A1 | Global | Exact SECA bypass | DenseNet-121 → 128-D token → two-layer BiLSTM → temporal attention |
+| A2 | Global + face | Masked SECA | Independent DenseNet-121 branches → tokens → SECA → BiLSTM → temporal attention |
+| A3 | Global + face + eyes | Masked SECA | Three independent DenseNet-121 branches → tokens → SECA → BiLSTM → temporal attention |
 
-The loader consumes the existing normalized `geometry` and `view_mask` fields
-and computes the deterministic 128-D temporal Fourier code from `frame_ids` in
-memory. It does not fabricate boxes and does not need to rewrite the large
-pixel caches.
+All experiments end in four independent four-class heads. The training objective is the arithmetic mean of four ordinary cross-entropy losses; no focal, ordinal, semantic-expert, or auxiliary loss is hidden in the engine.
 
-Important: if a cache contains only already-cropped pixels and does not retain
-the original face/eyes bounding boxes, the original ROI position cannot be
-reconstructed from the crop. Do not treat a full-frame fallback as genuine ROI
-geometry. Restore the box metadata from the crop-building stage when the
-position-aware ablation must be scientifically valid.
+The main modules are intentionally separated:
 
-The optional augmentation script can write the same model inputs to compact
-`*.positions.npz` sidecars:
+- `src/data/`: NPZ/label pairing, 15-segment frame sampling, synchronized rotation, and uint8 tensor layout conversion.
+- `src/models/`: DenseNet-121 branches, crop tokens, masked SECA, BiLSTM, temporal attention, and task heads.
+- `src/engine/`: batch preparation, training/evaluation, metrics, checkpointing, plots, and protected early stopping.
+- `src/experiment_configs.py`: the single source of truth for A1/A2/A3 training policy.
+- `src/train.py`: command-line assembly only.
 
-- `roi_geometry [N,3,7]`: normalized `cx,cy,w,h,area,quality,valid`
-- `temporal_position [N]`
-- `temporal_positional_encoding [N,128]`
-- `view_mask [N,3]`
+## Requirements
 
-The default is a small `clip.npz.positions.npz` sidecar, leaving the expensive
-pixel cache untouched. Training reads sidecars automatically. Use
-`--write-mode inplace` to atomically insert the same arrays into each original
-cache.
+- Python 3.10 or newer
+- A CUDA-capable PyTorch installation for practical training
+- The DAiSEE crop cache in the layout below (label CSVs are included)
 
-## Labels (required, stored locally at the repository root)
-
-`crop_cache_manifest.json` is only a cache-build summary. It contains cache
-counts and configuration but **does not contain the four training targets**.
-
-Copy these three original files from the DAiSEE download into `Labels/` beside
-`train.py`:
-
-```text
-Labels/
-  TrainLabels.csv
-  ValidationLabels.csv
-  TestLabels.csv
-```
-
-The standard columns `ClipID`, `Boredom`, `Engagement`, `Confusion`, and
-`Frustration` are read directly. The loader matches `ClipID` to the `.npz`
-filename inside the corresponding split. Label rows without a corresponding
-processed cache are reported and skipped; cached clips with no label are never
-used.
-
-### Optional custom label manifest
-
-Use CSV or JSON. CSV needs these columns (recognized capitalization aliases are
-also accepted):
-
-```csv
-clip_id,split,cache_path,engagement,boredom,confusion,frustration
-1100011002,Train,Train/110001/1100011002.npz,2,1,0,0
-1100012001,Validation,Validation/110001/1100012001.npz,3,0,1,0
-1100013001,Test,Test/110001/1100013001.npz,2,1,0,1
-```
-
-`cache_path` may be absolute or relative to `CACHE_ROOT`. If omitted, the loader
-indexes `.npz` files recursively by clip ID and requires a unique match.
-
-## Setup and run
-
-This GitHub repository uses a **flattened layout**. The Python files, extracted
-dataset, and label directory are all directly inside the repository root. Do
-not create a `daisee_crop_seca_bilstm/` subdirectory.
-
-The required Tesla layout is:
-
-```text
-Tesla_Engagement_Pipeline/
-  train.py
-  model.py
-  preflight.py
-  requirements.txt
-  daisee_crop_cache_v1/
-    Train/
-    Validation/
-    Test/
-    crop_cache_manifest.json
-  Labels/
-    TrainLabels.csv
-    ValidationLabels.csv
-    TestLabels.csv
-```
-
-`daisee_crop_cache_v1/`, its ZIP, `Labels/`, and generated outputs are local
-machine data and are intentionally ignored by Git. Pulling a code update does
-not delete or relocate them.
-
-1. Pull the latest code from the repository root:
+On DGX Spark, start with an NVIDIA-supported CUDA PyTorch/torchvision environment for Linux ARM64. Do not copy an x86-only wheel URL into the DGX setup.
 
 ```bash
-cd ~/Tesla_Engagement_Pipeline
-git pull origin main
-```
-
-2. If the dataset is still zipped, extract it into the same root. The archive
-   must contain the top-level `daisee_crop_cache_v1/` directory:
-
-```bash
-unzip daisee_crop_cache_v1.zip -d .
-```
-
-3. Activate the Tesla virtual environment and install the pinned CUDA 12.8
-   packages plus the test runner:
-
-```bash
-source venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-4. Validate paths, labels, cache matching, and position metadata before using
-   the GPU:
+Windows PowerShell:
 
-```bash
-python preflight.py
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-5. Run the component tests, including the CUDA-AMP dtype regression test:
+## Data layout
 
-```bash
-python -m pytest -q
-```
-
-6. Verify a complete forward pass:
-
-```bash
-python smoke_test.py
-```
-
-7. Start training only after all commands above pass:
-
-```bash
-python train.py
-```
-
-Optional: precompute compact position sidecars. This now understands the real
-consolidated `geometry`, `bboxes`, and `view_mask` keys:
-
-```bash
-python add_positional_metadata_to_cache.py
-```
-
-Useful overrides:
-
-```bash
-python train.py \
-  --cache-root /data/daisee_crop_cache_v1 \
-  --labels-root /home/ubuntu/Tesla_Engagement_Pipeline/Labels \
-  --output-root /data/daisee/outputs \
-  --batch-size 2 --workers 4 --device cuda
-```
-
-Resume with the run's latest checkpoint:
-
-```bash
-python train.py --resume /path/to/latest_model.pt
-```
-
-The default experiment is from scratch, as specified by the controlled
-architecture. `--pretrained-backbones` intentionally changes that experiment.
-
-## CUDA mixed-precision safety
-
-Training uses AMP on CUDA. DenseNet can therefore return `float16` features
-from `float32` image tensors. The masked-view scatter buffer in `model.py` is
-created from the encoder output, so its dtype and device always match before
-`index_copy` runs. This prevents:
+The large DAiSEE crop cache is not committed. Place the prepared cache beside `src/`; the three label CSVs are included under `Labels/`:
 
 ```text
-RuntimeError: index_copy_(): self and source expected to have the same dtype,
-but got (self) Float and (source) Half
+project-root/
+├── daisee_crop_cache_v1/
+│   ├── crop_cache_manifest.json
+│   ├── Train/<person_id>/<clip_id>.npz
+│   ├── Validation/<person_id>/<clip_id>.npz
+│   └── Test/<person_id>/<clip_id>.npz
+├── Labels/
+│   ├── TrainLabels.csv
+│   ├── ValidationLabels.csv
+│   └── TestLabels.csv
+├── src/
+├── tests/
+└── requirements.txt
 ```
 
-The regression test `test_encode_views_preserves_amp_encoder_dtype` reproduces
-that exact mixed-dtype condition and also checks that gradients still reach all
-three encoders. If this error appears on the Tesla after an update, stop rather
-than disabling AMP or editing tensors manually. Confirm that `git pull origin
-main` completed, then rerun `python -m pytest -q` before restarting training.
+Every NPZ archive must contain `global`, `face`, `eyes`, `frame_ids`, `geometry`, `view_mask`, and `view_order`. Only the views needed by the selected experiment are decompressed. See [DATA_LOADER_README.md](DATA_LOADER_README.md) for the cache contract and loader example.
 
-## Ten-frame sampling
+A sanitized [manifest example](examples/crop_cache_manifest.example.json) shows the required cache-level fields.
 
-Each clip is divided into 10 equal temporal segments. During training, one frame
-is sampled from every segment using an epoch- and clip-dependent seed. Therefore
-the selection changes each epoch while remaining reproducible. Validation and
-test always use the fixed center frame of each segment. DataLoader workers are
-restarted every epoch so this behavior is correct on both Windows (`spawn`) and
-Ubuntu (`fork`).
+## Run one ablation
 
-## Early stopping and best checkpoint
+From the repository root:
 
-Early-stop counting is disabled through epoch 149 and starts at epoch 150. Model
-selection and stopping use the joint score
+```bash
+python -m src.train --experiment a1
+python -m src.train --experiment a2
+python -m src.train --experiment a3
+```
 
-`validation mean macro-F1 - 0.10 * validation mean cross-entropy`.
-
-Thus neither the checkpoint nor the stop decision depends only on macro-F1.
-The patience is 20 counted epochs. These values live in `config.py`.
-
-## Output tree
+Each command creates a unique directory such as:
 
 ```text
-OUTPUT_ROOT/
-  daisee_crop_seca_bilstm_a3/
-    curves/
-      all_tasks_loss.png
-      all_tasks_macro_f1.png
-      all_tasks_accuracy.png
-      overall_mean_curves.png
-    history/
-      history.json
-      history.csv
-      final_evaluation.json
-    models/
-      best_model.pt
-      latest_model.pt
-    confusion_matrices/
-      validation/  (all four tasks as PNG + NPY)
-      test/        (all four tasks as PNG + NPY)
+outputs_regularized_15frame/a3_regularized_15f_20260812_083900_123456/
 ```
 
-Training bars use `leave=False`, so the current epoch bar is replaced. A static
-`Previous epoch output` line remains separately after each completed epoch.
+If a fresh-run destination already contains files, training stops instead of overwriting or silently resuming it.
 
-## Windows versus Ubuntu
+## Run A1, A2, and A3 sequentially
 
-The Python architecture and saved checkpoint format are the same. Only the
-environment differs:
+DGX/Linux:
 
-- Windows paths should be raw strings such as `r"D:\\DAiSEE\\crop_cache"`;
-  Ubuntu paths look like `"/data/DAiSEE/crop_cache"`.
-- The `if __name__ == "__main__"` guard is already present for Windows workers.
-- For debugging a Windows worker/pickling problem, try `--workers 0`; Ubuntu/DGX
-  normally handles `--workers 4` or higher.
-- This handoff pins the requested PyTorch CUDA 12.8 (`cu128`) build.
-  Do not copy a Windows virtual environment to Ubuntu; recreate the environment.
-- Checkpoints, `.npz` caches, JSON/CSV histories, and source files are portable.
+```bash
+chmod +x scripts/run_regularized_ablations.sh
+./scripts/run_regularized_ablations.sh
+```
+
+Windows PowerShell:
+
+```powershell
+.\scripts\run_regularized_ablations.ps1 -PythonBin .\.venv\Scripts\python.exe
+```
+
+Extra CLI arguments are forwarded to every ablation. For example, a DGX memory-constrained run can reduce the per-step batch while preserving the effective batch through accumulation:
+
+```bash
+./scripts/run_regularized_ablations.sh \
+  --batch-size 2 \
+  --gradient-accumulation-steps 2
+```
+
+Do not pass one shared `--run-name` through the wrapper: the script deliberately generates a distinct A1/A2/A3 name under one timestamped run group.
+
+## Important CLI overrides
+
+```bash
+python -m src.train --experiment a3 --help
+```
+
+Useful options include:
+
+- `--batch-size`, `--num-workers`, and `--prefetch-factor` for DGX memory/throughput tuning.
+- `--amp-dtype bfloat16|float16` or `--disable-amp`.
+- `--deterministic` for stricter repeatability at a possible performance cost.
+- `--no-imagenet-weights` to disable the default ImageNet initialization.
+- `--scheduler none` to disable ReduceLROnPlateau.
+- `--resume /path/to/latest_checkpoint.pt` only for an intentional recovery. Fresh runs default to `--resume none`.
+
+Changing `--epochs` below `--minimum-epochs` is rejected. The committed defaults satisfy the required 150-epoch minimum and 10-epoch post-warm-up patience contract.
+
+## Output artifacts
+
+Every completed run writes its configuration snapshot and, after each epoch, updates the latest checkpoint, history, validation confusion artifacts, and learning curves. A successful final evaluation includes:
+
+```text
+configuration.json
+latest_checkpoint.pt
+best_model.pt
+training_history.csv
+training_history.json
+best_validation_predictions.csv
+test_predictions.csv
+final_metrics.json
+validation_latest_*.csv|png|pdf
+test_*.csv|png|pdf
+loss_cost_curve.*
+task_loss_curves.*
+mean_metric_curves.*
+control/
+```
+
+`control/` contains safe between-epoch pause/stop signals documented in its generated `README.txt`.
+
+## Validation
+
+Run the complete test suite without DAiSEE data:
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+The tests cover tensor/dtype contracts, independent visual branches, the A1 SECA bypass, masked A2/A3 fusion, 15-frame loading, synchronized rotation, coupled L2 optimizer assembly, dropout wiring, and the 150-epoch early-stopping gate.
+
+On the DGX, validate one real batch through the production loader, model, loss, backward pass, and optimizer before launching long runs:
+
+```bash
+python tests/test.py --experiment a1 --device cuda
+python tests/test.py --experiment a2 --device cuda
+python tests/test.py --experiment a3 --device cuda
+```
+
+Use `--skip-backward` only for a lower-memory forward-only diagnostic; it is not a replacement for the DGX backward preflight.
+
+## Reproducibility notes
+
+- A seed is supplied to Python, NumPy, PyTorch, and DataLoader workers.
+- Validation and test use deterministic segment-center frames and no rotation.
+- Training chooses one random frame per temporal segment and one rotation angle per clip.
+- Configuration, model/optimizer/scheduler state, RNG state, best metric, and history are checkpointed.
+- Default runs intentionally do not resume. Explicit checkpoint recovery remains available for interrupted hardware jobs, but it must be requested.
+- The repository ignores the local DAiSEE crop cache, virtual environments, checkpoints, old outputs, and generated reports.

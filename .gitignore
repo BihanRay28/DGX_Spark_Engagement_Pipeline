@@ -1,59 +1,36 @@
-# Python cache files
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
+*.pyd
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
-# Virtual environments
+# Local environments and IDE files
 .venv/
 venv/
-env/
-ENV/
-
-# IDE and editor files
-.vscode/
 .idea/
-*.swp
-*.swo
+.vscode/
+*.code-workspace
 
-# Operating-system files
-.DS_Store
-Thumbs.db
-desktop.ini
+# Large DAiSEE crop inputs (restore locally; never publish)
+daisee_crop_cache_v1/
 
-# Training outputs
+# Training products and checkpoints
 outputs/
-runs/
-wandb/
-
-# Model checkpoints
+outputs_regularized_15frame/
+output/
 *.pt
 *.pth
 *.ckpt
-*.onnx
 
-# Extracted DAiSEE crop cache
-# Keep the ZIP, but do not commit its extracted contents.
-data/crop_cache/
-/daisee_crop_cache_v1/
-/daisee_crop_cache_v1.zip
-
-# DAiSEE labels are copied locally beside the dataset.
-/Labels/
-
-# Temporary cache augmentation files
-*.tmp
-*.bak
-
-# Logs
+# Generated reports, previews, and scratch files
+tmp/
+emotional_aware_smart_classroom_ablation_report.pdf
 *.log
 
-# Test coverage
-.coverage
-htmlcov/
-coverage.xml
-
-# Jupyter temporary files
-.ipynb_checkpoints/
+# OS files
+.DS_Store
+Thumbs.db

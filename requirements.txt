@@ -1,9 +1,20 @@
---extra-index-url https://download.pytorch.org/whl/cu128
+# DAiSEE crop-based SECA-BiLSTM training project
+#
+# Python requirement: Python 3.10 or newer.
+#
+# DGX Spark note:
+# Install a CUDA-enabled, Linux ARM64-compatible PyTorch/torchvision pair from
+# the DGX OS / NGC environment or PyTorch's official installer.  Do not copy a
+# CUDA wheel index from an x86 workstation.  The ranges below intentionally
+# allow pip to retain or resolve a mutually compatible platform-specific pair.
 
-torch==2.11.0+cu128
-torchvision==0.26.0+cu128
-numpy>=1.26
-Pillow>=10.0
-matplotlib>=3.8
-tqdm>=4.66
-pytest>=8.0
+# Core training and DenseNet-121 backbone
+torch>=2.3,<3.0
+torchvision>=0.18,<1.0
+
+# Direct-NPZ cache loading and deterministic frame sampling
+numpy>=1.26,<3.0
+
+# torchvision image support and the training-curve/confusion-matrix figures
+Pillow>=10.0,<13.0
+matplotlib>=3.8,<4.0
