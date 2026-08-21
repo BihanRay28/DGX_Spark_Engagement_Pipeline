@@ -2,7 +2,7 @@
 
 End-to-end PyTorch training code for the crop-based DAiSEE ablation study used in the Emotion-Aware Smart Classroom Cognitive Analysis project. The pipeline predicts four clip-level targets - Engagement, Boredom, Confusion, and Frustration - at DAiSEE levels 0-3.
 
-The current A1/A2/A3 training policy implements the supervisor-requested response to train/validation divergence: L2 regularization, synchronized rotation augmentation, dropout 0.50, 15 frames per clip, at least 150 completed epochs, and early stopping with patience 10 only after epoch 150.
+The current A1/A2/A3 training policy implements the supervisor-requested response to train/validation divergence: L2 regularization, synchronized rotation augmentation, dropout 0.50, 10 frames per clip, at least 150 completed epochs, and early stopping with patience 10 only after epoch 150.
 
 ![DAiSEE crop-based SECA-BiLSTM architecture](docs/DAiSEE_Crop_Based_SECA_BiLSTM_Architecture.png)
 
@@ -12,15 +12,15 @@ The current A1/A2/A3 training policy implements the supervisor-requested respons
 
 | Setting | A1 / A2 / A3 default | Behavior |
 |---|---:|---|
-| Frames per clip | 15 | Random segment sample for training; deterministic segment centers for validation/test |
-| Rotation augmentation | ±10 degrees | One sampled angle is applied to all 15 frames and every active crop view in a training clip |
+| Frames per clip | 10 | Random segment sample for training; deterministic segment centers for validation/test |
+| Rotation augmentation | ±10 degrees | One sampled angle is applied to all 10 frames and every active crop view in a training clip |
 | Dropout | 0.50 | BiLSTM and temporal attention for A1; SECA, BiLSTM, and temporal attention for A2/A3 |
 | L2 coefficient | `1e-4` | Coupled weight decay in `torch.optim.Adam` |
 | Maximum epochs | 300 | Safety cap for unattended runs |
 | Minimum epochs | 150 | Patience does not accumulate during epochs 1-150 |
 | Early-stopping patience | 10 | Starts at epoch 151 and monitors validation mean macro-F1 |
 | Resume policy | `none` | Every default invocation starts with new model/optimizer state |
-| Output root | `outputs_regularized_15frame/` | Kept separate from the historical `outputs/` experiments |
+| Output root | `outputs_regularized_10frame/` | Kept separate from the historical `outputs/` experiments |
 
 The best checkpoint is selected only by validation mean macro-F1. Test metrics are produced after reloading that checkpoint; the test split is never used for checkpoint selection.
 
@@ -37,7 +37,7 @@ All experiments end in four independent four-class heads. The training objective
 
 The main modules are intentionally separated:
 
-- `src/data/`: NPZ/label pairing, 15-segment frame sampling, synchronized rotation, and uint8 tensor layout conversion.
+- `src/data/`: NPZ/label pairing, 10-segment frame sampling, synchronized rotation, and uint8 tensor layout conversion.
 - `src/models/`: DenseNet-121 branches, crop tokens, masked SECA, BiLSTM, temporal attention, and task heads.
 - `src/engine/`: batch preparation, training/evaluation, metrics, checkpointing, plots, and protected early stopping.
 - `src/experiment_configs.py`: the single source of truth for A1/A2/A3 training policy.
@@ -104,7 +104,7 @@ python -m src.train --experiment a3
 Each command creates a unique directory such as:
 
 ```text
-outputs_regularized_15frame/a3_regularized_15f_20260812_083900_123456/
+outputs_regularized_10frame/a3_regularized_10f_20260821_083900_123456/
 ```
 
 If a fresh-run destination already contains files, training stops instead of overwriting or silently resuming it.
@@ -134,6 +134,36 @@ Extra CLI arguments are forwarded to every ablation. For example, a DGX memory-c
 
 Do not pass one shared `--run-name` through the wrapper: the script deliberately generates a distinct A1/A2/A3 name under one timestamped run group.
 
+To run only selected ablations, list them explicitly:
+
+```bash
+EXPERIMENTS="a1 a3" ./scripts/run_regularized_ablations.sh
+```
+
+```powershell
+.\scripts\run_regularized_ablations.ps1 -Experiments a1,a3
+```
+
+## DGX Spark loader preflight
+
+The production loader starts workers with `spawn`, limits each worker to one PyTorch CPU thread, keeps workers alive between epochs, and applies a 120-second batch timeout. This avoids inheriting CUDA and host thread-pool state through Linux `fork`, which can leave the parent and every worker asleep before epoch 1. Pinned-memory staging is automatically disabled on the GB10 unified-memory GPU.
+
+Before leaving a long run unattended, measure the real cache path without constructing a model or CUDA context:
+
+```bash
+python scripts/benchmark_data_loader.py --experiment a3 --workers 0 2 4 8
+```
+
+Use the reported recommendation for the training launch, for example:
+
+```bash
+./scripts/run_regularized_ablations.sh --num-workers 4
+```
+
+The benchmark reports first-batch latency and steady clip throughput. A worker failure now exits with a timeout instead of appearing stuck indefinitely. `--num-workers 0` remains the safe fallback if multiprocessing is unhealthy.
+
+The 150-epoch minimum is a substantially longer policy than the earlier runs that stopped after roughly 25-46 epochs. Reverting from 15 to 10 frames reduces per-clip work, but it does not make all three 150-epoch ablations an overnight guarantee. Use the subset option above if the available wall-clock window is shorter.
+
 ## Important CLI overrides
 
 ```bash
@@ -143,6 +173,7 @@ python -m src.train --experiment a3 --help
 Useful options include:
 
 - `--batch-size`, `--num-workers`, and `--prefetch-factor` for DGX memory/throughput tuning.
+- `--worker-start-method spawn|forkserver` and `--loader-timeout-seconds` for loader-process diagnostics; keep the safe `spawn` default unless benchmarking proves otherwise.
 - `--amp-dtype bfloat16|float16` or `--disable-amp`.
 - `--deterministic` for stricter repeatability at a possible performance cost.
 - `--no-imagenet-weights` to disable the default ImageNet initialization.
@@ -182,7 +213,7 @@ Run the complete test suite without DAiSEE data:
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-The tests cover tensor/dtype contracts, independent visual branches, the A1 SECA bypass, masked A2/A3 fusion, 15-frame loading, synchronized rotation, coupled L2 optimizer assembly, dropout wiring, and the 150-epoch early-stopping gate.
+The tests cover tensor/dtype contracts, independent visual branches, the A1 SECA bypass, masked A2/A3 fusion, 10-frame loading, synchronized rotation, coupled L2 optimizer assembly, dropout wiring, and the 150-epoch early-stopping gate.
 
 On the DGX, validate one real batch through the production loader, model, loss, backward pass, and optimizer before launching long runs:
 

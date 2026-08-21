@@ -9,7 +9,13 @@ from torch import nn
 
 from src.engine.trainer import TrainerConfig, _update_early_stopping_counter
 from src.experiment_configs import ExperimentPreset, default_experiment_preset
-from src.train import _build_model, _build_optimizer, _default_run_name, build_parser
+from src.train import (
+    _build_model,
+    _build_optimizer,
+    _default_run_name,
+    _resolve_pin_memory,
+    build_parser,
+)
 
 
 class RegularizedAblationPolicyTests(unittest.TestCase):
@@ -17,7 +23,7 @@ class RegularizedAblationPolicyTests(unittest.TestCase):
         for experiment in ("a1", "a2", "a3"):
             with self.subTest(experiment=experiment):
                 preset = default_experiment_preset(experiment)
-                self.assertEqual(preset.num_frames, 15)
+                self.assertEqual(preset.num_frames, 10)
                 self.assertEqual(preset.minimum_epochs, 150)
                 self.assertEqual(preset.epochs, 300)
                 self.assertEqual(preset.early_stopping_patience, 10)
@@ -86,9 +92,11 @@ class RegularizedAblationPolicyTests(unittest.TestCase):
     def test_fresh_runs_are_the_cli_default_and_names_are_unique_style(self) -> None:
         args = build_parser().parse_args(["--experiment", "a1"])
         self.assertEqual(args.resume, "none")
+        self.assertEqual(args.worker_start_method, "spawn")
+        self.assertEqual(args.loader_timeout_seconds, 120.0)
         self.assertRegex(
             _default_run_name("a1"),
-            re.compile(r"^a1_regularized_15f_\d{8}_\d{6}_\d{6}$"),
+            re.compile(r"^a1_regularized_10f_\d{8}_\d{6}_\d{6}$"),
         )
 
     def test_preset_validation_rejects_invalid_epoch_contract(self) -> None:
@@ -96,6 +104,23 @@ class RegularizedAblationPolicyTests(unittest.TestCase):
         values["epochs"] = 100
         with self.assertRaisesRegex(ValueError, "cannot exceed"):
             ExperimentPreset(**values)
+
+    def test_gb10_unified_memory_disables_pinned_loader_buffers(self) -> None:
+        with patch("src.train.torch.cuda.get_device_name", return_value="NVIDIA GB10"):
+            self.assertFalse(
+                _resolve_pin_memory(
+                    torch.device("cuda"),
+                    explicitly_disabled=False,
+                )
+            )
+
+        with patch("src.train.torch.cuda.get_device_name", return_value="NVIDIA H100"):
+            self.assertTrue(
+                _resolve_pin_memory(
+                    torch.device("cuda"),
+                    explicitly_disabled=False,
+                )
+            )
 
 
 if __name__ == "__main__":

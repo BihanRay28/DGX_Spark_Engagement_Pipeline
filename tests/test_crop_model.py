@@ -29,7 +29,7 @@ class _TinyDenseNetReplacement(nn.Module):
 
 class CropAblationModelContractTests(unittest.TestCase):
     BATCH_SIZE = 2
-    NUM_FRAMES = 15
+    NUM_FRAMES = 10
 
     def _build_model(self, active_views: tuple[str, ...]) -> CropAblationModel:
         # Replacing only the heavyweight visual branch keeps this integration
@@ -125,7 +125,7 @@ class CropAblationModelContractTests(unittest.TestCase):
         )
         self.assertEqual(output.logits.shape, (2, 4, 4))
 
-    def test_a3_15_frame_graph_supports_backward(self) -> None:
+    def test_a3_10_frame_graph_supports_backward(self) -> None:
         model = self._build_model(("global", "face", "eyes")).train()
         images, geometry, view_mask = self._batch(("global", "face", "eyes"))
         output = model(images, geometry, view_mask)

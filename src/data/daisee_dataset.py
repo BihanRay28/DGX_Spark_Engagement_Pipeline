@@ -33,6 +33,7 @@ TARGET_ORDER: Final[tuple[str, ...]] = (
     "Confusion",
     "Frustration",
 )
+SAFE_MULTIPROCESSING_CONTEXTS: Final[tuple[str, ...]] = ("spawn", "forkserver")
 VIDEO_FILENAME_SUFFIXES: Final[tuple[str, ...]] = (
     ".avi",
     ".mp4",
@@ -426,7 +427,7 @@ class DAiSEECropDataset(Dataset[dict[str, Any]]):
         split: str,
         experiment: str,
         paths: ProjectPaths | None = None,
-        num_frames: int = 15,
+        num_frames: int = 10,
         rotation_degrees: float = 0.0,
         stochastic_sampling: bool | None = None,
         verify_paths: bool = True,
@@ -577,6 +578,27 @@ class DAiSEECropDataset(Dataset[dict[str, Any]]):
         return sample
 
 
+def _initialize_dataloader_worker(worker_id: int) -> None:
+    """Keep each spawned NPZ/rotation worker single-threaded and reproducible.
+
+    ``torchvision.rotate`` can otherwise create a full OpenMP team inside every
+    worker.  Eight workers times a host-sized thread team badly oversubscribes
+    the DGX Spark CPU and can starve the process that feeds CUDA.
+    """
+
+    if not isinstance(worker_id, int) or isinstance(worker_id, bool) or worker_id < 0:
+        raise ValueError(f"worker_id must be a non-negative integer, got {worker_id!r}.")
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # PyTorch permits setting inter-op threads only before parallel work
+        # starts.  A freshly spawned worker normally takes the branch above;
+        # this fallback remains safe if a backend initialized it during import.
+        pass
+    np.random.seed(torch.initial_seed() % (2**32))
+
+
 def build_dataloader(
     dataset: DAiSEECropDataset,
     *,
@@ -587,15 +609,34 @@ def build_dataloader(
     pin_memory: bool = True,
     persistent_workers: bool = True,
     prefetch_factor: int = 2,
+    multiprocessing_context: str = "spawn",
+    timeout_seconds: float = 120.0,
     seed: int = 42,
 ) -> DataLoader[dict[str, Any]]:
-    """Construct a reproducible, configurable PyTorch DataLoader."""
+    """Construct a reproducible DataLoader safe for CUDA on Linux.
+
+    Worker processes use ``spawn`` by default.  The training engine moves the
+    model to CUDA before the first loader iterator is created, so Linux's
+    default ``fork`` method can inherit a live CUDA/thread-pool state and hang
+    before yielding the first batch.  ``spawn`` starts clean workers instead.
+    """
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
     if num_workers < 0:
         raise ValueError(f"num_workers cannot be negative, got {num_workers}")
     if prefetch_factor <= 0:
         raise ValueError(f"prefetch_factor must be positive, got {prefetch_factor}")
+    if multiprocessing_context not in SAFE_MULTIPROCESSING_CONTEXTS:
+        raise ValueError(
+            "multiprocessing_context must be one of "
+            f"{SAFE_MULTIPROCESSING_CONTEXTS}, got {multiprocessing_context!r}."
+        )
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)):
+        raise TypeError("timeout_seconds must be a non-negative number.")
+    if not np.isfinite(float(timeout_seconds)) or float(timeout_seconds) < 0.0:
+        raise ValueError(
+            f"timeout_seconds must be finite and non-negative, got {timeout_seconds!r}."
+        )
 
     generator = torch.Generator()
     generator.manual_seed(seed)
@@ -611,4 +652,7 @@ def build_dataloader(
     if num_workers > 0:
         kwargs["persistent_workers"] = persistent_workers
         kwargs["prefetch_factor"] = prefetch_factor
+        kwargs["multiprocessing_context"] = multiprocessing_context
+        kwargs["timeout"] = float(timeout_seconds)
+        kwargs["worker_init_fn"] = _initialize_dataloader_worker
     return DataLoader(**kwargs)

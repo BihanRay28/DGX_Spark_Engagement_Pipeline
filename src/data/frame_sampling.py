@@ -7,7 +7,7 @@ import numpy as np
 
 def sample_segment_indices(
     num_frames: int,
-    num_samples: int = 15,
+    num_samples: int = 10,
     *,
     training: bool,
     rng: np.random.Generator | None = None,

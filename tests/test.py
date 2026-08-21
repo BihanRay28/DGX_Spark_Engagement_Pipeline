@@ -68,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-root", type=Path, default=None)
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.add_argument("--batch-size", type=_positive_int, default=1)
-    parser.add_argument("--num-frames", type=_positive_int, default=15)
+    parser.add_argument("--num-frames", type=_positive_int, default=10)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--amp-dtype", choices=("bfloat16", "float16"), default="bfloat16")
