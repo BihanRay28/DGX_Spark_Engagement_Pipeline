@@ -93,7 +93,7 @@ class CropAblationModel(nn.Module):
         view_mask: [B, T, 3]    bool
 
     ``sequence_mask`` is optional because the current loader provides a fixed
-    fifteen-frame sequence.  If future collation adds padding, it must be a
+    ten-frame sequence.  If future collation adds padding, it must be a
     right-padded ``bool [B, T]`` tensor; ``TwoLayerBiLSTM`` validates it.
     """
 

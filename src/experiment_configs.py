@@ -117,7 +117,7 @@ _SHARED_CROP_PRESET: Final[dict[str, Any]] = {
     "epochs": 300,
     "minimum_epochs": 150,
     "batch_size": 4,
-    "num_frames": 15,
+    "num_frames": 10,
     "learning_rate": 1.0e-4,
     # torch.optim.Adam uses coupled weight decay, i.e. an L2 penalty.
     "weight_decay": 1.0e-4,

@@ -72,7 +72,7 @@ class ProjectPaths:
             labels=resolved_root / "Labels",
             src=resolved_root / "src",
             outputs=resolved_root / "outputs",
-            regularized_outputs=resolved_root / "outputs_regularized_15frame",
+            regularized_outputs=resolved_root / "outputs_regularized_10frame",
         )
 
     def split_cache(self, split: str) -> Path:

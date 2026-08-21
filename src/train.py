@@ -122,6 +122,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-frames", type=_positive_int, default=None)
     parser.add_argument("--num-workers", type=_nonnegative_int, default=None)
     parser.add_argument("--prefetch-factor", type=_positive_int, default=None)
+    parser.add_argument(
+        "--worker-start-method",
+        choices=("spawn", "forkserver"),
+        default="spawn",
+        help=(
+            "Safe multiprocessing method for loader workers. 'spawn' is the "
+            "DGX/Linux default because workers start after CUDA initialization."
+        ),
+    )
+    parser.add_argument(
+        "--loader-timeout-seconds",
+        type=_nonnegative_float,
+        default=120.0,
+        help="Fail clearly if a worker cannot yield a batch within this many seconds.",
+    )
     parser.add_argument("--learning-rate", type=_positive_float, default=None)
     parser.add_argument("--weight-decay", type=_nonnegative_float, default=None)
     parser.add_argument(
@@ -245,7 +260,25 @@ def _build_optimizer(
 
 def _default_run_name(experiment: str) -> str:
     timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S_%f")
-    return f"{experiment}_regularized_15f_{timestamp}"
+    return f"{experiment}_regularized_10f_{timestamp}"
+
+
+def _is_gb10_device(device: torch.device) -> bool:
+    """Return whether ``device`` is the DGX Spark's integrated GB10 GPU."""
+
+    if device.type != "cuda":
+        return False
+    return "GB10" in torch.cuda.get_device_name(device).upper()
+
+
+def _resolve_pin_memory(device: torch.device, *, explicitly_disabled: bool) -> bool:
+    """Avoid the discrete-GPU pinned-transfer path on GB10 unified memory."""
+
+    return (
+        device.type == "cuda"
+        and not explicitly_disabled
+        and not _is_gb10_device(device)
+    )
 
 
 def _extra_configuration(
@@ -254,6 +287,7 @@ def _extra_configuration(
     preset: ExperimentPreset,
     args: argparse.Namespace,
     device: torch.device,
+    pin_memory: bool,
     cache_inventory: CacheInventory,
     datasets: dict[str, DAiSEECropDataset],
 ) -> dict[str, Any]:
@@ -282,8 +316,20 @@ def _extra_configuration(
             "validation_test_rotation_degrees": 0.0,
             "num_workers": preset.num_workers,
             "prefetch_factor": preset.prefetch_factor,
-            "pin_memory": not args.no_pin_memory and device.type == "cuda",
+            "pin_memory": pin_memory,
+            "pin_memory_policy": (
+                "disabled for GB10 unified memory"
+                if _is_gb10_device(device)
+                else "explicitly disabled"
+                if args.no_pin_memory
+                else "enabled for discrete CUDA transfer"
+                if pin_memory
+                else "not applicable on CPU"
+            ),
             "persistent_workers": not args.no_persistent_workers,
+            "worker_start_method": args.worker_start_method,
+            "loader_timeout_seconds": args.loader_timeout_seconds,
+            "worker_torch_threads": 1 if preset.num_workers > 0 else None,
         },
         "model": {
             "experiment": preset.normalized_experiment,
@@ -347,13 +393,18 @@ def run(args: argparse.Namespace) -> int:
         + " | ".join(datasets[split].pairing.summary() for split in ("train", "validation", "test")),
         flush=True,
     )
-    pin_memory = not args.no_pin_memory and device.type == "cuda"
+    pin_memory = _resolve_pin_memory(
+        device,
+        explicitly_disabled=args.no_pin_memory,
+    )
     loader_options = {
         "batch_size": preset.batch_size,
         "num_workers": preset.num_workers,
         "pin_memory": pin_memory,
         "persistent_workers": not args.no_persistent_workers,
         "prefetch_factor": preset.prefetch_factor,
+        "multiprocessing_context": args.worker_start_method,
+        "timeout_seconds": args.loader_timeout_seconds,
         "seed": args.seed,
     }
     train_loader = build_dataloader(datasets["train"], shuffle=True, **loader_options)
@@ -390,7 +441,8 @@ def run(args: argparse.Namespace) -> int:
         f"| batch_size={preset.batch_size}, frames={preset.num_frames}, "
         f"rotation=+/-{preset.rotation_degrees:g} degrees, dropout={preset.dropout:.2f}, "
         f"minimum_epochs={preset.minimum_epochs}, patience={preset.early_stopping_patience}, "
-        f"workers={preset.num_workers}",
+        f"workers={preset.num_workers} ({args.worker_start_method}), "
+        f"prefetch={preset.prefetch_factor}, pin_memory={pin_memory}",
         flush=True,
     )
     fit(
@@ -407,6 +459,7 @@ def run(args: argparse.Namespace) -> int:
             preset=preset,
             args=args,
             device=device,
+            pin_memory=pin_memory,
             cache_inventory=cache_inventory,
             datasets=datasets,
         ),

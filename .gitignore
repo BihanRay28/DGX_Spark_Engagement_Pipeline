@@ -21,6 +21,7 @@ daisee_crop_cache_v1/
 # Training products and checkpoints
 outputs/
 outputs_regularized_15frame/
+outputs_regularized_10frame/
 output/
 *.pt
 *.pth

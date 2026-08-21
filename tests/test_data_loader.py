@@ -13,6 +13,7 @@ import torch
 from src.data.daisee_dataset import (
     DAiSEECropDataset,
     _clean_clip_id,
+    _initialize_dataloader_worker,
     build_dataloader,
     load_crop_cache_manifest,
 )
@@ -73,8 +74,8 @@ class DataLoaderContractTests(unittest.TestCase):
 
     def test_validation_sampling_uses_segment_centres(self) -> None:
         self.assertEqual(
-            sample_segment_indices(50, 15, training=False).tolist(),
-            [1, 5, 8, 11, 15, 18, 21, 25, 28, 31, 35, 38, 41, 45, 48],
+            sample_segment_indices(50, 10, training=False).tolist(),
+            [2, 7, 12, 17, 22, 27, 32, 37, 42, 47],
         )
 
     def test_video_filename_suffixes_are_removed_from_clip_ids(self) -> None:
@@ -96,7 +97,7 @@ class DataLoaderContractTests(unittest.TestCase):
 
         with self.assertWarnsRegex(RuntimeWarning, "cannot be sampled"):
             dataset = DAiSEECropDataset(
-                split="validation", experiment="b1", paths=self.paths, num_frames=15
+                split="validation", experiment="b1", paths=self.paths, num_frames=10
             )
         self.assertEqual(len(dataset), 1)
         self.assertEqual(dataset.pairing.label_count, 2)
@@ -113,19 +114,19 @@ class DataLoaderContractTests(unittest.TestCase):
         for experiment, views in expected_views.items():
             with self.subTest(experiment=experiment):
                 dataset = DAiSEECropDataset(
-                    split="validation", experiment=experiment, paths=self.paths, num_frames=15
+                    split="validation", experiment=experiment, paths=self.paths, num_frames=10
                 )
                 self.assertEqual(dataset.records[0].archive_path, self.expected_archive)
                 sample = dataset[0]
                 present = {view for view in ("global", "face", "eyes") if view in sample}
                 self.assertEqual(present, views)
-                self.assertEqual(sample["global"].shape, (15, 3, 224, 224))
+                self.assertEqual(sample["global"].shape, (10, 3, 224, 224))
                 self.assertEqual(sample["global"].dtype, torch.uint8)
-                self.assertEqual(sample["geometry"].shape, (15, 3, 7))
+                self.assertEqual(sample["geometry"].shape, (10, 3, 7))
                 self.assertEqual(sample["geometry"].dtype, torch.float32)
-                self.assertEqual(sample["view_mask"].shape, (15, 3))
+                self.assertEqual(sample["view_mask"].shape, (10, 3))
                 self.assertEqual(sample["view_mask"].dtype, torch.bool)
-                self.assertEqual(sample["frame_ids"].shape, (15,))
+                self.assertEqual(sample["frame_ids"].shape, (10,))
                 self.assertEqual(sample["targets"].tolist(), [2, 1, 3, 0])
 
     def test_dataloader_and_accelerator_transform(self) -> None:
@@ -133,24 +134,53 @@ class DataLoaderContractTests(unittest.TestCase):
             split="validation", experiment="a3", paths=self.paths
         )
         batch = next(iter(build_dataloader(dataset, batch_size=1, num_workers=0)))
-        self.assertEqual(batch["global"].shape, (1, 15, 3, 224, 224))
+        self.assertEqual(batch["global"].shape, (1, 10, 3, 224, 224))
         normalized = ImageNetNormalize()(batch["global"])
         self.assertEqual(normalized.shape, batch["global"].shape)
         self.assertEqual(normalized.dtype, torch.float32)
+
+    def test_worker_loader_uses_spawn_timeout_and_single_thread_initializer(self) -> None:
+        dataset = DAiSEECropDataset(
+            split="validation", experiment="a1", paths=self.paths
+        )
+        loader = build_dataloader(
+            dataset,
+            batch_size=1,
+            num_workers=1,
+            persistent_workers=False,
+            multiprocessing_context="spawn",
+            timeout_seconds=7.0,
+        )
+        assert loader.multiprocessing_context is not None
+        self.assertEqual(loader.multiprocessing_context.get_start_method(), "spawn")
+        self.assertEqual(loader.timeout, 7.0)
+        self.assertIs(loader.worker_init_fn, _initialize_dataloader_worker)
+
+    def test_unsafe_fork_context_is_rejected(self) -> None:
+        dataset = DAiSEECropDataset(
+            split="validation", experiment="a1", paths=self.paths
+        )
+        with self.assertRaisesRegex(ValueError, "multiprocessing_context"):
+            build_dataloader(
+                dataset,
+                batch_size=1,
+                num_workers=1,
+                multiprocessing_context="fork",
+            )
 
     def test_rotation_uses_one_angle_for_all_frames_and_views(self) -> None:
         unrotated = DAiSEECropDataset(
             split="validation",
             experiment="a3",
             paths=self.paths,
-            num_frames=15,
+            num_frames=10,
             rotation_degrees=0.0,
         )[0]
         augmented_dataset = DAiSEECropDataset(
             split="validation",
             experiment="a3",
             paths=self.paths,
-            num_frames=15,
+            num_frames=10,
             rotation_degrees=10.0,
         )
         with patch.object(

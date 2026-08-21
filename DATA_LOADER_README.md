@@ -40,11 +40,17 @@ from src.data import DAiSEECropDataset, build_dataloader
 dataset = DAiSEECropDataset(
     split="train",
     experiment="a3",
-    num_frames=15,
+    num_frames=10,
     rotation_degrees=10.0,
 )
 loader = build_dataloader(dataset, batch_size=2, num_workers=8)
 ```
+
+Workers use the safe `spawn` start method, one PyTorch CPU thread per worker,
+persistent processes, and a finite first-batch timeout by default. This avoids
+forking the Linux training process after CUDA/thread-pool initialization. On a
+DGX Spark, the training entry point also disables pinned-memory staging for the
+GB10 unified-memory GPU.
 
 The returned target order is always:
 
@@ -54,9 +60,15 @@ The returned target order is always:
 
 Images stay as `torch.uint8` with batch shape `[B,T,C,H,W]`. Transfer each
 active view with `non_blocking=True`, then apply `ImageNetNormalize` on the
-accelerator before the DenseNet forward pass. Start with 8 workers and benchmark
-4, 8, 12, and 16 on the DGX Spark. `pin_memory` is configurable because its
-benefit should be measured on the Spark's unified-memory platform.
+accelerator before the DenseNet forward pass. Benchmark the actual cache before
+a long run instead of assuming that more workers are faster:
+
+```bash
+python scripts/benchmark_data_loader.py --experiment a3 --workers 0 2 4 8
+```
+
+Pass the recommended count to training with `--num-workers N`. If worker
+multiprocessing is unhealthy, `--num-workers 0` is the safe fallback.
 
 Run the included contract tests without installing any extra test package:
 
